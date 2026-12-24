@@ -1,0 +1,28 @@
+name: daily-screener
+on:
+  schedule:
+    - cron: "10 7 * * 1-5"   # 평일 16:10 (한국시간)
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -U finance-datareader pandas
+      - run: python stock_screener.py
+      - run: mkdir site && cp screener_result/report.html site/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5
