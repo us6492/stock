@@ -35,56 +35,60 @@ KST = timezone(timedelta(hours=9))
 OUT = Path("screener_result")
 
 
-def load_universe():
-    """시총 조건을 통과한 종목 목록. 목록 서버가 실패하면 직전 저장본을 사용."""
-    cache = OUT / "listing_cache.csv"
-    note = ""
-    for attempt in range(3):
+LISTING_URL = ("https://raw.githubusercontent.com/FinanceData/fdr_krx_data_cache/"
+               "master/data/listing/krx/{}.csv")
+
+
+def number(df, col):
+    if col not in df.columns:
+        return pd.Series(float("nan"), index=df.index)
+    return pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
+
+
+def read_listing():
+    """KRX 서버에 접속하지 않고, GitHub에 저장된 날짜별 목록을 최신부터 찾음."""
+    fallback, last_error = None, None
+    for back in range(30):
+        day = (datetime.now(KST) - timedelta(days=back)).strftime("%Y-%m-%d")
         try:
-            df = fdr.StockListing("KRX")
-            df.to_csv(cache, index=False, encoding="utf-8-sig")
-            break
+            df = pd.read_csv(LISTING_URL.format(day), dtype={"Code": str})
         except Exception as e:
-            print(f"종목 목록 수신 실패({attempt + 1}/3): {e}")
-            time.sleep(3)
-    else:
-        if not cache.exists():
-            sys.exit("종목 목록을 받지 못했습니다. 잠시 후 다시 실행하세요.")
-        df = pd.read_csv(cache, dtype={"Code": str})
-        note = "종목 목록·시가총액은 이전에 저장한 값을 사용함"
+            last_error = e
+            continue
+        if number(df, "Marcap").notna().mean() > 0.5:
+            return df, day
+        # 시가총액이 빈 파일: 상장주식수가 있으면 예비용으로 보관
+        if fallback is None and number(df, "Stocks").notna().any():
+            fallback = (df, day)
+    if fallback:
+        return fallback
+    sys.exit(f"종목 목록을 받지 못했습니다: {last_error}")
 
-    # 실행 기록에 원본 형식을 남김 (문제가 생기면 이 부분으로 원인 확인)
-    print(f"목록 원본: {len(df)}행, 항목: {list(df.columns)}")
-    print(df.head(3).to_string())
 
-    def number(col):
-        if col not in df.columns:
-            return pd.Series(float("nan"), index=df.index)
-        return pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
-
-    df["Code"] = df["Code"].astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(6)
-    # 시가총액이 비어 있으면 종가 x 상장주식수로 계산
-    df["Marcap"] = number("Marcap").fillna(number("Close") * number("Stocks"))
-
-    # 시장 표기가 달라져도 동작하도록 코넥스만 제외
-    market = df["Market"].astype(str).str.upper()
-    print("시장 구분:", market.value_counts().to_dict())
-    df = df[~market.str.contains("KONEX|KNX|코넥스")].copy()
+def load_universe():
+    df, day = read_listing()
+    print(f"종목 목록 {day}: {len(df)}행")
+    df["Code"] = df["Code"].astype(str).str.zfill(6)
+    df["Marcap"] = number(df, "Marcap")
+    df["Stocks"] = number(df, "Stocks")
+    df = df[~df["Market"].astype(str).str.upper().str.contains("KONEX")].copy()
     if not INCLUDE_PREFERRED:
         df = df[df["Code"].str.endswith("0")].copy()
-    df["Stocks"] = number("Stocks")
-    print(f"코넥스 등 제외 후 {len(df)}종목, 시총이 빈 종목 {df['Marcap'].isna().sum()}개")
+    note = f"종목 목록 기준: {day}"
     return df[["Code", "Name", "Market", "Marcap", "Stocks"]].reset_index(drop=True), note
+
+
+LAST_ERROR = []
 
 
 def fetch_price(code, start):
     for attempt in range(3):
         try:
-            df = fdr.DataReader(code, start)
+            df = fdr.DataReader(f"NAVER:{code}", start)
             if df is not None and len(df):
                 return df
-        except Exception:
-            pass
+        except Exception as e:
+            LAST_ERROR[:] = [repr(e)[:500]]
         time.sleep(1 + attempt)
     return None
 
@@ -95,6 +99,14 @@ def drop_unfinished_bar(df):
     if df.index[-1].date() == now.date() and (now.hour, now.minute) < (15, 40):
         return df.iloc[:-1]
     return df
+
+
+def check_price_source():
+    """시세 서버가 막혀 있으면 수천 번 시도하기 전에 원인을 남기고 중단."""
+    start = (datetime.now(KST) - timedelta(days=20)).strftime("%Y-%m-%d")
+    if fetch_price("005930", start) is None:
+        sys.exit(f"네이버 시세를 받지 못했습니다: {LAST_ERROR}")
+    print("네이버 시세 접속 확인")
 
 
 def download(codes, start):
@@ -173,6 +185,7 @@ def sparkline(df, w=320, h=110):
 def screen():
     OUT.mkdir(exist_ok=True)
     universe, note = load_universe()
+    check_price_source()
     universe, no_marcap = apply_marcap(universe)
     print(f"시총 조건 통과: {len(universe)}종목. 일봉 수집 중...")
 
