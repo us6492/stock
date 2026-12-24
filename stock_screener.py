@@ -1,0 +1,288 @@
+"""
+일봉 이동평균 종목 선별기 (KOSPI + KOSDAQ)
+
+조건
+  1. SMA25, SMA75 가 상승 중 (전일보다 높음)
+  2. 종가 > SMA75
+  3. 시가총액 >= 1조원
+
+설치:  pip install -U finance-datareader pandas
+실행:  python stock_screener.py
+결과:  screener_result/report.html  (브라우저로 열기), 날짜별 CSV
+"""
+
+import html
+import os
+import sys
+import time
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+import FinanceDataReader as fdr
+
+# ───────── 설정 (여기만 바꾸면 됨) ─────────
+MIN_MARCAP = 1_000_000_000_000   # 시가총액 하한 (원)
+INCLUDE_PREFERRED = False        # 우선주 포함 여부
+CHART_DAYS = 120                 # 차트에 그릴 거래일 수
+WORKERS = 6                      # 동시 다운로드 수 (차단되면 줄이기)
+OPEN_BROWSER = "CI" not in os.environ   # 자동 실행 서버에서는 열지 않음
+# ─────────────────────────────────────────
+
+KST = timezone(timedelta(hours=9))
+OUT = Path("screener_result")
+
+
+def load_universe():
+    """시총 조건을 통과한 종목 목록. 목록 서버가 실패하면 직전 저장본을 사용."""
+    cache = OUT / "listing_cache.csv"
+    note = ""
+    for attempt in range(3):
+        try:
+            df = fdr.StockListing("KRX")
+            df.to_csv(cache, index=False, encoding="utf-8-sig")
+            break
+        except Exception as e:
+            print(f"종목 목록 수신 실패({attempt + 1}/3): {e}")
+            time.sleep(3)
+    else:
+        if not cache.exists():
+            sys.exit("종목 목록을 받지 못했습니다. 잠시 후 다시 실행하세요.")
+        df = pd.read_csv(cache, dtype={"Code": str})
+        note = "종목 목록·시가총액은 이전에 저장한 값을 사용함"
+
+    df["Code"] = df["Code"].astype(str).str.zfill(6)
+    df["Marcap"] = pd.to_numeric(df["Marcap"], errors="coerce")
+    df = df[df["Market"].astype(str).str.startswith(("KOSPI", "KOSDAQ"))]
+    df = df[df["Marcap"] >= MIN_MARCAP]
+    if not INCLUDE_PREFERRED:
+        df = df[df["Code"].str.endswith("0")]
+    return df[["Code", "Name", "Market", "Marcap"]].reset_index(drop=True), note
+
+
+def fetch_price(code, start):
+    for attempt in range(3):
+        try:
+            df = fdr.DataReader(code, start)
+            if df is not None and len(df):
+                return df
+        except Exception:
+            pass
+        time.sleep(1 + attempt)
+    return None
+
+
+def drop_unfinished_bar(df):
+    """장 마감 전에 실행하면 오늘 봉은 미완성이므로 제외."""
+    now = datetime.now(KST)
+    if df.index[-1].date() == now.date() and (now.hour, now.minute) < (15, 40):
+        return df.iloc[:-1]
+    return df
+
+
+def evaluate(df):
+    """지표 계산 + 날짜별 조건 충족 여부."""
+    df = df[df["Close"] > 0].copy()
+    for n in (5, 25, 75):
+        df[f"SMA{n}"] = df["Close"].rolling(n).mean()
+    ok = df["Close"] > df["SMA75"]
+    for n in (25, 75):
+        s = df[f"SMA{n}"]
+        ok &= s > s.shift(1)
+    df["OK"] = ok
+    return df
+
+
+def streak(flags):
+    """최근일부터 거꾸로, 조건이 연속으로 유지된 거래일 수."""
+    count = 0
+    for v in reversed(flags.tolist()):
+        if not v:
+            break
+        count += 1
+    return count
+
+
+def sparkline(df, w=320, h=110):
+    d = df.tail(CHART_DAYS)
+    cols = ["Close", "SMA5", "SMA25", "SMA75"]
+    lo, hi = d[cols].min().min(), d[cols].max().max()
+    span = (hi - lo) or 1
+    step = w / max(len(d) - 1, 1)
+    lines = []
+    for col, cls in zip(cols, ["c", "s5", "s25", "s75"]):
+        pts = " ".join(
+            f"{i * step:.1f},{h - 4 - (v - lo) / span * (h - 8):.1f}"
+            for i, v in enumerate(d[col]) if pd.notna(v)
+        )
+        lines.append(f'<polyline class="{cls}" points="{pts}"/>')
+    return f'<svg viewBox="0 0 {w} {h}" preserveAspectRatio="none">{"".join(lines)}</svg>'
+
+
+def screen():
+    OUT.mkdir(exist_ok=True)
+    universe, note = load_universe()
+    print(f"시총 조건 통과: {len(universe)}종목. 일봉 수집 중...")
+
+    start = (datetime.now(KST) - timedelta(days=450)).strftime("%Y-%m-%d")
+    prices, failed = {}, []
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        jobs = {pool.submit(fetch_price, c, start): c for c in universe["Code"]}
+        for i, job in enumerate(as_completed(jobs), 1):
+            code, df = jobs[job], job.result()
+            if df is not None:
+                df = drop_unfinished_bar(df)
+            if df is None or df.empty:
+                failed.append(code)
+            else:
+                prices[code] = df
+            if i % 50 == 0:
+                print(f"  {i}/{len(jobs)}")
+
+    if not prices:
+        sys.exit("일봉 데이터를 하나도 받지 못했습니다. 네트워크를 확인하세요.")
+    base_date = max(df.index[-1] for df in prices.values())
+
+    rows, short, halted = [], 0, 0
+    for u in universe.itertuples():
+        if u.Code not in prices:
+            continue
+        raw = prices[u.Code]
+        # 거래정지 종목 제외
+        if raw.index[-1] < base_date or raw["Volume"].iloc[-1] == 0:
+            halted += 1
+            continue
+        df = evaluate(raw)
+        # 상장한 지 얼마 안 돼 75일선을 판정할 수 없는 종목
+        if len(df) < 76:
+            short += 1
+            continue
+        if not df["OK"].iloc[-1]:
+            continue
+        last, prev = df.iloc[-1], df.iloc[-2]
+        rows.append({
+            "code": u.Code,
+            "name": u.Name,
+            "market": u.Market,
+            "marcap": u.Marcap / 1e12,
+            "close": last["Close"],
+            "change": (last["Close"] / prev["Close"] - 1) * 100,
+            "gap75": (last["Close"] / last["SMA75"] - 1) * 100,
+            "days": streak(df["OK"]),
+            "chart": sparkline(df),
+        })
+
+    rows.sort(key=lambda r: (r["days"], -r["marcap"]))
+    stats = {
+        "date": base_date.strftime("%Y-%m-%d"),
+        "universe": len(universe),
+        "failed": len(failed),
+        "halted": halted,
+        "short": short,
+        "note": note,
+    }
+    return rows, stats
+
+
+PAGE = """<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>이평선 선별 __DATE__</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--fg:#16181d;--sub:#6b7280;--line:#e5e7eb}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--fg:#e8eaed;--sub:#9aa0aa;--line:#2a2e37}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font-family:system-ui,"Malgun Gothic",sans-serif}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--sub);font-size:13px;margin:2px 0}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+input,select{padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);font-size:14px}
+#grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(280px,1fr))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;text-decoration:none;color:inherit}
+.row{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.name{font-weight:700}.up{color:#e5383b}.down{color:#2f6fed}
+.new{background:#e5383b;color:#fff;border-radius:4px;font-size:11px;padding:1px 5px;margin-left:4px}
+svg{width:100%;height:110px;margin-top:8px}
+polyline{fill:none;stroke-width:1.2;vector-effect:non-scaling-stroke}
+.c{stroke:var(--fg)}.s5{stroke:#f59e0b}.s25{stroke:#10b981}.s75{stroke:#8b5cf6;stroke-width:2}
+.key b{margin-right:10px;font-weight:600}
+</style></head><body>
+<h1>이평선 상승 종목 __COUNT__개</h1>
+<p class="sub">기준일 __DATE__ · 시총 조건 통과 __UNIVERSE__종목 중 · 신규 __NEW__개</p>
+<p class="sub">제외: 수신 실패 __FAILED__ · 거래정지 __HALTED__ · 상장기간 부족 __SHORT__</p>
+<p class="sub">__NOTE__</p>
+<p class="sub key"><b>━ 종가</b><b style="color:#f59e0b">━ 5일</b><b style="color:#10b981">━ 25일</b><b style="color:#8b5cf6">━ 75일</b></p>
+<div class="bar">
+<input id="q" placeholder="종목명 검색">
+<select id="sort">
+<option value="days">최근 진입순</option>
+<option value="marcap">시가총액순</option>
+<option value="gap">75일선에 가까운순</option>
+<option value="change">등락률순</option>
+</select>
+<label class="sub"><input type="checkbox" id="only"> 신규만</label>
+</div>
+<div id="grid">__CARDS__</div>
+<script>
+const grid=document.getElementById('grid'),q=document.getElementById('q'),
+sort=document.getElementById('sort'),only=document.getElementById('only');
+function render(){
+  const k=sort.value,desc=(k==='marcap'||k==='change'),cards=[...grid.children];
+  cards.sort((a,b)=>desc?b.dataset[k]-a.dataset[k]:a.dataset[k]-b.dataset[k]);
+  cards.forEach(c=>{
+    const hit=c.dataset.name.toLowerCase().includes(q.value.toLowerCase());
+    c.style.display=hit&&(!only.checked||c.dataset.days==='1')?'':'none';
+    grid.appendChild(c);
+  });
+}
+[q,sort,only].forEach(e=>e.addEventListener('input',render));
+</script></body></html>"""
+
+
+def card(r):
+    cls = "up" if r["change"] > 0 else "down" if r["change"] < 0 else ""
+    badge = '<span class="new">신규</span>' if r["days"] == 1 else ""
+    name = html.escape(str(r["name"]))
+    url = f"https://finance.naver.com/item/main.naver?code={r['code']}"
+    return (
+        f'<a class="card" href="{url}" target="_blank" data-name="{name}" data-days="{r["days"]}" '
+        f'data-marcap="{r["marcap"]}" data-gap="{r["gap75"]}" data-change="{r["change"]}">'
+        f'<div class="row"><span class="name">{name}{badge}</span>'
+        f'<span class="{cls}">{r["close"]:,.0f}원 {r["change"]:+.2f}%</span></div>'
+        f'<div class="row sub"><span>{r["code"]} · {r["market"]} · {r["marcap"]:,.1f}조</span>'
+        f'<span>75선 +{r["gap75"]:.1f}% · {r["days"]}일째</span></div>'
+        f'{r["chart"]}</a>'
+    )
+
+
+def save(rows, stats):
+    page = PAGE
+    values = {
+        "DATE": stats["date"],
+        "COUNT": len(rows),
+        "UNIVERSE": stats["universe"],
+        "NEW": sum(r["days"] == 1 for r in rows),
+        "FAILED": stats["failed"],
+        "HALTED": stats["halted"],
+        "SHORT": stats["short"],
+        "NOTE": stats["note"],
+    }
+    for k, v in values.items():
+        page = page.replace(f"__{k}__", str(v))
+    page = page.replace("__CARDS__", "".join(card(r) for r in rows))
+
+    report = OUT / "report.html"
+    report.write_text(page, encoding="utf-8")
+    table = pd.DataFrame(rows, columns=["code", "name", "market", "marcap", "close",
+                                        "change", "gap75", "days", "chart"])
+    table.drop(columns="chart").round(2).to_csv(
+        OUT / f"{stats['date']}.csv", index=False, encoding="utf-8-sig")
+    return report
+
+
+if __name__ == "__main__":
+    rows, stats = screen()
+    report = save(rows, stats)
+    print(f"\n기준일 {stats['date']}: {len(rows)}종목 선별 → {report.resolve()}")
+    if OPEN_BROWSER:
+        webbrowser.open(report.resolve().as_uri())
