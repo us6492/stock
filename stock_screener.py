@@ -53,12 +53,30 @@ def load_universe():
         df = pd.read_csv(cache, dtype={"Code": str})
         note = "종목 목록·시가총액은 이전에 저장한 값을 사용함"
 
-    df["Code"] = df["Code"].astype(str).str.zfill(6)
-    df["Marcap"] = pd.to_numeric(df["Marcap"], errors="coerce")
-    df = df[df["Market"].astype(str).str.startswith(("KOSPI", "KOSDAQ"))]
+    # 실행 기록에 원본 형식을 남김 (문제가 생기면 이 부분으로 원인 확인)
+    print(f"목록 원본: {len(df)}행, 항목: {list(df.columns)}")
+    print(df.head(3).to_string())
+
+    def number(col):
+        if col not in df.columns:
+            return pd.Series(float("nan"), index=df.index)
+        return pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
+
+    df["Code"] = df["Code"].astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(6)
+    # 시가총액이 비어 있으면 종가 x 상장주식수로 계산
+    df["Marcap"] = number("Marcap").fillna(number("Close") * number("Stocks"))
+
+    # 시장 표기가 달라져도 동작하도록 코넥스만 제외
+    market = df["Market"].astype(str).str.upper()
+    print("시장 구분:", market.value_counts().to_dict())
+    df = df[~market.str.contains("KONEX|KNX|코넥스")]
+    print(f"코넥스 제외: {len(df)}행, 최대 시총: {df['Marcap'].max():,.0f}")
     df = df[df["Marcap"] >= MIN_MARCAP]
+    print(f"시총 조건 적용: {len(df)}행")
     if not INCLUDE_PREFERRED:
         df = df[df["Code"].str.endswith("0")]
+    if df.empty:
+        sys.exit("시총 조건을 통과한 종목이 없습니다. 위의 '목록 원본' 내용을 확인해야 합니다.")
     return df[["Code", "Name", "Market", "Marcap"]].reset_index(drop=True), note
 
 
