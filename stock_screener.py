@@ -12,9 +12,12 @@
 """
 
 import html
+import json
 import os
+import struct
 import sys
 import time
+import zlib
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -239,7 +242,10 @@ def screen():
 PAGE = """<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>이평선 선별 __DATE__</title>
+<title>종목선별 __DATE__</title>
+<meta name="theme-color" content="#0f1115">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
 <style>
 :root{--bg:#f5f6f8;--card:#fff;--fg:#16181d;--sub:#6b7280;--line:#e5e7eb}
 @media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--fg:#e8eaed;--sub:#9aa0aa;--line:#2a2e37}}
@@ -286,6 +292,11 @@ function render(){
   });
 }
 [q,sort,only].forEach(e=>e.addEventListener('input',render));
+// 앱을 다시 열었을 때 10분 이상 지났으면 새 결과를 불러옴
+const loaded=Date.now();
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&Date.now()-loaded>600000) location.reload();
+});
 </script></body></html>"""
 
 
@@ -303,6 +314,60 @@ def card(r):
         f'<span>75선 +{r["gap75"]:.1f}% · {r["days"]}일째</span></div>'
         f'{r["chart"]}</a>'
     )
+
+
+def make_icon(size):
+    """앱 아이콘(PNG): 어두운 바탕에 우상향하는 두 선."""
+    def height(points, x):
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            if x0 <= x <= x1:
+                return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+        return None
+
+    lines = [
+        ([(.20, .60), (.38, .46), (.52, .54), (.80, .26)], (229, 56, 59), .040),
+        ([(.20, .74), (.50, .66), (.80, .50)], (139, 92, 246), .032),
+    ]
+    raw = bytearray()
+    for j in range(size):
+        raw.append(0)
+        for i in range(size):
+            x, y, color = i / size, j / size, (15, 17, 21)
+            for points, rgb, thick in lines:
+                h = height(points, x)
+                if h is not None and abs(y - h) < thick:
+                    color = rgb
+            raw.extend(color)
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
+
+
+def save_web(page):
+    """휴대폰에 앱처럼 설치할 수 있는 웹 폴더 생성."""
+    web = OUT / "web"
+    web.mkdir(exist_ok=True)
+    (web / "index.html").write_text(page, encoding="utf-8")
+    icons = []
+    for size in (192, 512):
+        (web / f"icon-{size}.png").write_bytes(make_icon(size))
+        icons.append({"src": f"icon-{size}.png", "sizes": f"{size}x{size}",
+                      "type": "image/png", "purpose": "any"})
+    manifest = {
+        "name": "종목선별", "short_name": "종목선별",
+        "id": "./", "start_url": "./", "scope": "./",
+        "display": "standalone",
+        "background_color": "#0f1115", "theme_color": "#0f1115",
+        "icons": icons,
+    }
+    (web / "manifest.webmanifest").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
 
 def save(rows, stats):
@@ -323,6 +388,7 @@ def save(rows, stats):
 
     report = OUT / "report.html"
     report.write_text(page, encoding="utf-8")
+    save_web(page)
     table = pd.DataFrame(rows, columns=["code", "name", "market", "marcap", "close",
                                         "change", "gap75", "days", "chart"])
     table.drop(columns="chart").round(2).to_csv(
