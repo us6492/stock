@@ -20,7 +20,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -U finance-datareader pandas
       - run: python stock_screener.py
-      - run: mkdir site && cp screener_result/report.html site/index.html
+      - run: cp -r screener_result/web site
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
