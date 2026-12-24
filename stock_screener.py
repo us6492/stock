@@ -5,6 +5,7 @@
   1. SMA25, SMA75 가 상승 중 (전일보다 높음)
   2. 종가 > SMA75
   3. 시가총액 >= 1조원
+  4. SMA25 > SMA75
 
 설치:  pip install -U finance-datareader pandas
 실행:  python stock_screener.py
@@ -151,7 +152,7 @@ def evaluate(df):
     df = df[df["Close"] > 0].copy()
     for n in (5, 25, 75):
         df[f"SMA{n}"] = df["Close"].rolling(n).mean()
-    ok = df["Close"] > df["SMA75"]
+    ok = (df["Close"] > df["SMA75"]) & (df["SMA25"] > df["SMA75"])
     for n in (25, 75):
         s = df[f"SMA{n}"]
         ok &= s > s.shift(1)
