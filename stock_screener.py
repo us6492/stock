@@ -69,15 +69,12 @@ def load_universe():
     # 시장 표기가 달라져도 동작하도록 코넥스만 제외
     market = df["Market"].astype(str).str.upper()
     print("시장 구분:", market.value_counts().to_dict())
-    df = df[~market.str.contains("KONEX|KNX|코넥스")]
-    print(f"코넥스 제외: {len(df)}행, 최대 시총: {df['Marcap'].max():,.0f}")
-    df = df[df["Marcap"] >= MIN_MARCAP]
-    print(f"시총 조건 적용: {len(df)}행")
+    df = df[~market.str.contains("KONEX|KNX|코넥스")].copy()
     if not INCLUDE_PREFERRED:
-        df = df[df["Code"].str.endswith("0")]
-    if df.empty:
-        sys.exit("시총 조건을 통과한 종목이 없습니다. 위의 '목록 원본' 내용을 확인해야 합니다.")
-    return df[["Code", "Name", "Market", "Marcap"]].reset_index(drop=True), note
+        df = df[df["Code"].str.endswith("0")].copy()
+    df["Stocks"] = number("Stocks")
+    print(f"코넥스 등 제외 후 {len(df)}종목, 시총이 빈 종목 {df['Marcap'].isna().sum()}개")
+    return df[["Code", "Name", "Market", "Marcap", "Stocks"]].reset_index(drop=True), note
 
 
 def fetch_price(code, start):
@@ -98,6 +95,40 @@ def drop_unfinished_bar(df):
     if df.index[-1].date() == now.date() and (now.hour, now.minute) < (15, 40):
         return df.iloc[:-1]
     return df
+
+
+def download(codes, start):
+    """여러 종목의 일봉을 동시에 수집. (성공분, 실패 종목)"""
+    prices, failed = {}, []
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        jobs = {pool.submit(fetch_price, c, start): c for c in codes}
+        for i, job in enumerate(as_completed(jobs), 1):
+            code, df = jobs[job], job.result()
+            if df is not None:
+                df = drop_unfinished_bar(df)
+            if df is None or df.empty:
+                failed.append(code)
+            else:
+                prices[code] = df
+            if i % 200 == 0:
+                print(f"  {i}/{len(jobs)}", flush=True)
+    return prices, failed
+
+
+def apply_marcap(universe):
+    """시총이 비어 있으면 (최근 종가 x 상장주식수)로 계산한 뒤 하한 적용."""
+    empty = universe["Marcap"].isna() & (universe["Stocks"] > 0)
+    failed = []
+    if empty.any():
+        print(f"시가총액 직접 계산: {empty.sum()}종목 종가 수집 중...")
+        start = (datetime.now(KST) - timedelta(days=20)).strftime("%Y-%m-%d")
+        recent, failed = download(universe.loc[empty, "Code"], start)
+        close = universe["Code"].map({c: d["Close"].iloc[-1] for c, d in recent.items()})
+        universe.loc[empty, "Marcap"] = close[empty] * universe.loc[empty, "Stocks"]
+    passed = universe[universe["Marcap"] >= MIN_MARCAP].reset_index(drop=True)
+    if passed.empty:
+        sys.exit(f"시총 조건을 통과한 종목이 없습니다. 종가 수신 실패 {len(failed)}종목.")
+    return passed, len(failed)
 
 
 def evaluate(df):
@@ -142,23 +173,11 @@ def sparkline(df, w=320, h=110):
 def screen():
     OUT.mkdir(exist_ok=True)
     universe, note = load_universe()
+    universe, no_marcap = apply_marcap(universe)
     print(f"시총 조건 통과: {len(universe)}종목. 일봉 수집 중...")
 
     start = (datetime.now(KST) - timedelta(days=450)).strftime("%Y-%m-%d")
-    prices, failed = {}, []
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        jobs = {pool.submit(fetch_price, c, start): c for c in universe["Code"]}
-        for i, job in enumerate(as_completed(jobs), 1):
-            code, df = jobs[job], job.result()
-            if df is not None:
-                df = drop_unfinished_bar(df)
-            if df is None or df.empty:
-                failed.append(code)
-            else:
-                prices[code] = df
-            if i % 50 == 0:
-                print(f"  {i}/{len(jobs)}")
-
+    prices, failed = download(universe["Code"], start)
     if not prices:
         sys.exit("일봉 데이터를 하나도 받지 못했습니다. 네트워크를 확인하세요.")
     base_date = max(df.index[-1] for df in prices.values())
@@ -196,7 +215,7 @@ def screen():
     stats = {
         "date": base_date.strftime("%Y-%m-%d"),
         "universe": len(universe),
-        "failed": len(failed),
+        "failed": len(failed) + no_marcap,
         "halted": halted,
         "short": short,
         "note": note,
